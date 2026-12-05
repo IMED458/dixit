@@ -44,7 +44,6 @@ export interface DixitState {
 
 export type Result = { error?: string };
 const POOL: Card[] = DEFAULT_CARDS;
-const GAME_DECK_SIZE = 84;
 
 function shuffle<T>(arr: T[]): T[] {
   const a = [...arr];
@@ -60,7 +59,10 @@ export const DEFAULT_SETTINGS: RoomSettings = {
 };
 
 function selectGameDeck(): Card[] {
-  return shuffle(POOL).slice(0, Math.min(GAME_DECK_SIZE, POOL.length));
+  // Use the WHOLE shuffled library as the game deck. Cards are dealt without
+  // replacement and never returned, so no image repeats during a game and no
+  // player can ever hold two of the same card.
+  return shuffle(POOL);
 }
 
 export class DixitRoom {
@@ -327,9 +329,10 @@ export class DixitRoom {
     const roundScores = calculateRoundScores(d.storytellerPlayerId!, d.submissions, d.votes, profiles);
     roundScores.forEach(sd => { const pl = d.players.find(p => p.id === sd.playerId); if (pl) pl.score = sd.newTotalScore; });
     d.lastRoundScores = roundScores;
+    // The game is NOT limited by a round count — it runs until someone reaches
+    // the target score.
     const winner = d.players.find(p => p.score >= d.settings.winningScore);
-    const maxRoundsReached = d.roundNumber >= d.settings.maxRounds;
-    if (winner || maxRoundsReached) {
+    if (winner) {
       const sorted = [...d.players].sort((a, b) => b.score - a.score);
       d.winnerPlayerId = sorted[0].id;
     }
@@ -378,7 +381,11 @@ export class DixitRoom {
         if (d.deck.length === 0) {
           const held = new Set<string>();
           Object.values(d.playerHands).forEach(h => h.forEach(c => held.add(c.id)));
-          d.deck = shuffle(this.activeCardPool().filter(c => !held.has(c.id)));
+          // Prefer cards never used this game (no repeats). Only if the whole
+          // library is exhausted do we fall back to recycling discarded cards.
+          let fresh = POOL.filter(c => !held.has(c.id) && !used.has(c.id));
+          if (fresh.length === 0) fresh = POOL.filter(c => !held.has(c.id));
+          d.deck = shuffle(fresh);
         }
         if (d.deck.length > 0) { const drawn = d.deck.pop()!; hand.push(drawn); used.add(drawn.id); }
       }

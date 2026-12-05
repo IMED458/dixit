@@ -57,7 +57,12 @@ export function calculateRoundScores(
     let bonusVotePoints = 0;
 
     if (isStoryteller) {
-      if (!everyoneGuessed && !nobodyGuessed) storytellerPoints = 3;
+      // Penalty rules: if EVERYONE guessed the storyteller's card, the clue was
+      // too obvious → -3; if NOBODY guessed, it was too obscure → -2; otherwise
+      // the normal +3.
+      if (everyoneGuessed) storytellerPoints = -3;
+      else if (nobodyGuessed) storytellerPoints = -2;
+      else storytellerPoints = 3;
     } else {
       if (everyoneGuessed || nobodyGuessed) {
         correctGuessPoints = 2;

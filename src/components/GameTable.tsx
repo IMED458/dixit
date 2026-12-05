@@ -81,12 +81,16 @@ export const GameTable: React.FC<GameTableProps> = ({
     setLocallySubmitted(false);
   }, [roomState.roundNumber, roomState.phase]);
 
-  // Guaranteed-visible fallback so a card never renders as a broken icon.
+  // Guaranteed-visible fallback so a card never renders as a broken icon. Uses a
+  // distinct picsum id derived from the card id (range 300+) so a rare failed
+  // image can't collide with another card's picture.
   const handleImgError = (e: React.SyntheticEvent<HTMLImageElement>, cardId: string) => {
     const img = e.currentTarget;
     if (img.dataset.fallback === '1') return;
     img.dataset.fallback = '1';
-    img.src = `https://picsum.photos/seed/${encodeURIComponent(cardId)}/400/600`;
+    let h = 7;
+    for (let i = 0; i < cardId.length; i++) h = (h * 31 + cardId.charCodeAt(i)) >>> 0;
+    img.src = `https://picsum.photos/id/${300 + (h % 600)}/400/600`;
   };
 
   const selectedHandInHand = !!selectedHandCardId && myState.hand.some((c) => c.id === selectedHandCardId);
@@ -476,12 +480,13 @@ export const GameTable: React.FC<GameTableProps> = ({
                       <span className="text-xs text-slate-400">
                         {sc.correctGuessPoints > 0 && `+${sc.correctGuessPoints} გამოცნობა `}
                         {sc.storytellerPoints > 0 && `+${sc.storytellerPoints} მთხრობელი `}
+                        {sc.storytellerPoints < 0 && `${sc.storytellerPoints} მთხრობელი `}
                         {sc.bonusVotePoints > 0 && `+${sc.bonusVotePoints} ბლეფი `}
                       </span>
                     </div>
                   </div>
-                  <span className="text-lg font-mono font-black text-emerald-400">
-                    +{sc.totalRoundPoints}
+                  <span className={`text-lg font-mono font-black ${sc.totalRoundPoints < 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                    {sc.totalRoundPoints >= 0 ? `+${sc.totalRoundPoints}` : sc.totalRoundPoints}
                   </span>
                 </div>
               ))}

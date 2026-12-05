@@ -212,6 +212,8 @@ export default function App() {
             onSubmitVote={handleSubmitVote}
             onUpdateSettings={handleUpdateSettings}
             onSendReaction={handleSendReaction}
+            onNextRound={() => sendAction({ type: 'NEXT_ROUND' })}
+            onKickPlayer={(targetPlayerId) => sendAction({ type: 'KICK_PLAYER', targetPlayerId })}
           />
         )}
       </main>

@@ -147,7 +147,11 @@ export const i18n = {
       },
       {
         title: 'ქულების დარიცხვა',
-        desc: 'თუ ყველამ ან არავინ გამოიცნო: მთხრობელს 0 ქულა, სხვებს +2. თუ ზოგმა გამოიცნო: მთხრობელს +3, გამომცნობებს +3. გარდა ამისა, ყოველი მოთამაშე იღებს +1 ბონუს ქულას თავის ბარათზე მიღებულ ყოველ ხმაზე!'
+        desc: 'თუ ყველამ გამოიცნო მთხრობელის ბარათი: მთხრობელს აკლდება 3 ქულა, სხვებს +2. თუ ვერავინ გამოიცნო: მთხრობელს აკლდება 2 ქულა, სხვებს +2. თუ ზოგმა გამოიცნო: მთხრობელს +3, გამომცნობებს +3. გარდა ამისა, ყოველი მოთამაშე იღებს +1 ბონუს ქულას თავის ბარათზე მიღებულ ყოველ ხმაზე! ქულა 0-ზე ქვემოთ არ ჩადის.'
+      },
+      {
+        title: 'თამაშის დასასრული',
+        desc: 'რაუნდების რაოდენობა შეზღუდული არ არის — თამაში მთავრდება, როცა ვინმე სამიზნე ქულას მიაღწევს (ან ბარათები ამოიწურება). ერთ თამაშში ერთი და იგივე სურათი ორჯერ არასდროს ჩნდება.'
       }
     ]
   },
@@ -292,7 +296,11 @@ export const i18n = {
       },
       {
         title: 'Scoring',
-        desc: 'If everyone or nobody guesses: Storyteller gets 0 pts, others get +2. If some guess: Storyteller gets +3, correct guessers get +3. Every player receives +1 bonus point for each vote their card tricked!'
+        desc: 'If everyone guesses the Storyteller card: Storyteller loses 3 pts, others get +2. If nobody guesses: Storyteller loses 2 pts, others get +2. If some guess: Storyteller gets +3, correct guessers get +3. Every player receives +1 bonus point for each vote their card tricked! Scores never go below 0.'
+      },
+      {
+        title: 'End of the game',
+        desc: 'There is no round limit — the game ends when someone reaches the target score (or the deck runs out). No picture ever appears twice in one game.'
       }
     ]
   }

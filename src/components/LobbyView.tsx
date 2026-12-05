@@ -48,9 +48,11 @@ export const LobbyView: React.FC<LobbyViewProps> = ({
   const activePlayers = roomState.players.filter((p) => !p.isSpectator);
   const canStart = isHost && activePlayers.length >= 3;
 
+  // Only resync while the modal is closed so live updates don't wipe edits.
+  const settingsKey = JSON.stringify(roomState.settings);
   useEffect(() => {
-    setLocalSettings(roomState.settings);
-  }, [roomState.settings]);
+    if (!showSettingsModal) setLocalSettings(roomState.settings);
+  }, [settingsKey, showSettingsModal]);
 
   useEffect(() => {
     if (!me) return;

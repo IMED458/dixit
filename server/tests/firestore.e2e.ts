@@ -47,8 +47,8 @@ function makeSeat(name: string): Seat {
 }
 
 async function main() {
-  const a = makeSeat('A'), b = makeSeat('B'), c = makeSeat('C');
-  await waitFor(() => !!a.client.uid && !!b.client.uid && !!c.client.uid);
+  const a = makeSeat('A'), b = makeSeat('B'), c = makeSeat('C'), d = makeSeat('D');
+  await waitFor(() => !!a.client.uid && !!b.client.uid && !!c.client.uid && !!d.client.uid);
   assert(!!a.client.uid, 'სამივე კლიენტი დაუკავშირდა (anonymous auth)');
 
   a.client.send({ type: 'CREATE_ROOM', displayName: 'ალისა', avatarUrl: '🔮' });
@@ -59,28 +59,32 @@ async function main() {
   b.client.send({ type: 'JOIN_ROOM', roomCode: code, displayName: 'ბექა', avatarUrl: '🌟' });
   await new Promise(r => setTimeout(r, 500));
   c.client.send({ type: 'JOIN_ROOM', roomCode: code, displayName: 'ცისკო', avatarUrl: '🦊' });
-  await waitFor(() => (a.pub?.players.length ?? 0) === 3 && !!b.pub && !!c.pub, 20000);
-  assert((a.pub?.players.length ?? 0) === 3, 'სამი მოთამაშე შემოვიდა (JOIN → host → views)');
-  if ((a.pub?.players.length ?? 0) !== 3) { console.log(`\n=== DIXIT FIRESTORE E2E: ${pass} Passed, ${fail} Failed (join არ დასრულდა) ===`); process.exit(1); }
+  await new Promise(r => setTimeout(r, 500));
+  d.client.send({ type: 'JOIN_ROOM', roomCode: code, displayName: 'დათო', avatarUrl: '🦉' });
+  await waitFor(() => (a.pub?.players.length ?? 0) === 4 && !!b.pub && !!c.pub && !!d.pub, 20000);
+  assert((a.pub?.players.length ?? 0) === 4, 'ოთხი მოთამაშე შემოვიდა (JOIN → host → views)');
+  if ((a.pub?.players.length ?? 0) !== 4) { console.log(`\n=== DIXIT FIRESTORE E2E: ${pass} Passed, ${fail} Failed (join არ დასრულდა) ===`); process.exit(1); }
 
   a.client.send({ type: 'START_GAME' });
-  await waitFor(() => a.pub!.phase === 'STORYTELLER_SELECTING' && [a, b, c].every(s => (s.priv?.hand.length ?? 0) === a.pub!.settings.handSize));
+  await waitFor(() => a.pub!.phase === 'STORYTELLER_SELECTING' && [a, b, c, d].every(s => (s.priv?.hand.length ?? 0) === a.pub!.settings.handSize));
   assert(a.pub!.phase === 'STORYTELLER_SELECTING', 'თამაში დაიწყო');
-  assert([a, b, c].every(s => (s.priv?.hand.length ?? 0) === a.pub!.settings.handSize), 'თითო მოთამაშეს დაურიგდა ხელი (privacy view)');
+  assert([a, b, c, d].every(s => (s.priv?.hand.length ?? 0) === a.pub!.settings.handSize), 'თითო მოთამაშეს დაურიგდა ხელი (privacy view)');
 
-  const seatOf = (id: string | null) => [a, b, c].find(s => s.client.uid === id)!;
+  const seatOf = (id: string | null) => [a, b, c, d].find(s => s.client.uid === id)!;
   const stSeat = seatOf(a.pub!.storytellerPlayerId);
   stSeat.client.send({ type: 'SUBMIT_CLUE_AND_CARD', clue: 'ოცნება', cardId: stSeat.priv!.hand[0].id });
   await waitFor(() => a.pub!.phase === 'PLAYERS_SELECTING');
   assert(a.pub!.phase === 'PLAYERS_SELECTING', 'მთხრობელმა გააგზავნა მინიშნება → PLAYERS_SELECTING');
 
-  [a, b, c].filter(s => s !== stSeat).forEach(s => s.client.send({ type: 'SUBMIT_PLAYER_CARD', cardId: s.priv!.hand[0].id }));
+  const allHands = [a, b, c, d].flatMap(s => s.priv!.hand.map(h => h.url));
+  assert(new Set(allHands).size === allHands.length, 'არცერთ ხელში არ არის განმეორებული სურათი');
+  [a, b, c, d].filter(s => s !== stSeat).forEach(s => s.client.send({ type: 'SUBMIT_PLAYER_CARD', cardId: s.priv!.hand[0].id }));
   await waitFor(() => a.pub!.phase === 'VOTING', 12000);
   assert(a.pub!.phase === 'VOTING', 'ყველამ ჩააგდო ბარათი → VOTING');
   const reveal = a.pub!.revealedCards || [];
-  assert(reveal.length === 3 && reveal.every((r: any) => r.ownerPlayerId === undefined), 'გამოვლენილი ბარათები ანონიმურია (privacy)');
+  assert(reveal.length === 4 && reveal.every((r: any) => r.ownerPlayerId === undefined), 'გამოვლენილი ბარათები ანონიმურია (privacy)');
 
-  const voters = [a, b, c].filter(s => s !== stSeat);
+  const voters = [a, b, c, d].filter(s => s !== stSeat);
   // Wait until each voter's private view reflects their own submitted card.
   await waitFor(() => voters.every(s => !!s.priv!.selectedCardId));
   voters.forEach(s => {
@@ -89,9 +93,29 @@ async function main() {
   });
   await waitFor(() => a.pub!.phase === 'ROUND_RESULTS', 12000);
   assert(a.pub!.phase === 'ROUND_RESULTS', 'ყველამ მისცა ხმა → ROUND_RESULTS');
-  assert(!!a.pub!.lastRoundScores && a.pub!.lastRoundScores.length === 3, 'რაუნდის ქულები დათვლილია');
+  assert(!!a.pub!.lastRoundScores && a.pub!.lastRoundScores.length === 4, 'რაუნდის ქულები დათვლილია');
 
-  [a, b, c].forEach(s => s.client.send({ type: 'LEAVE_ROOM' }));
+  // Host skips the results screen.
+  a.client.send({ type: 'NEXT_ROUND' });
+  await waitFor(() => a.pub!.phase === 'STORYTELLER_SELECTING' && a.pub!.roundNumber === 2, 12000);
+  assert(a.pub!.phase === 'STORYTELLER_SELECTING' && a.pub!.roundNumber === 2, '„შემდეგი რაუნდი“ ღილაკი → რაუნდი 2');
+
+  // Host leaves mid-game: the role passes on and the game keeps running.
+  a.client.send({ type: 'LEAVE_ROOM' });
+  await waitFor(() => !!b.pub && b.pub.players.length === 3 && b.pub.hostPlayerId !== a.client.uid, 15000);
+  assert(!!b.pub && b.pub.hostPlayerId !== a.client.uid, `ჰოსტის გასვლისას მასპინძლობა გადაეცა (${b.pub?.phase})`);
+  const rest = [b, c, d];
+  await waitFor(() => rest.every(s => (s.priv?.hand.length ?? 0) > 0), 10000);
+  const st2 = rest.find(s => s.client.uid === b.pub!.storytellerPlayerId);
+  assert(!!st2, 'ახალ მთხრობელს ხელი აქვს');
+  if (st2) {
+    st2.client.send({ type: 'SUBMIT_CLUE_AND_CARD', clue: 'ტესტი', cardId: st2.priv!.hand[0].id });
+    await waitFor(() => b.pub!.phase === 'PLAYERS_SELECTING', 15000);
+    assert(b.pub!.phase === 'PLAYERS_SELECTING', 'ახალი ჰოსტი ამუშავებს სვლებს — თამაში არ გაჭედა');
+  }
+
+  [b, c, d].forEach(s => s.client.send({ type: 'LEAVE_ROOM' }));
+  await new Promise(r => setTimeout(r, 2000));
   console.log(`\n=== DIXIT FIRESTORE E2E: ${pass} Passed, ${fail} Failed ===`);
   process.exit(fail > 0 ? 1 : 0);
 }

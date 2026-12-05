@@ -12,6 +12,11 @@ export interface PlayerProfile {
   score: number;
 }
 
+/** Storyteller penalty when every other player found their card (clue too obvious). */
+export const PENALTY_EVERYONE_GUESSED = 3;
+/** Storyteller penalty when nobody found their card (clue too obscure). */
+export const PENALTY_NOBODY_GUESSED = 2;
+
 export function calculateRoundScores(
   storytellerId: string,
   submissions: CardSubmission[],
@@ -24,19 +29,19 @@ export function calculateRoundScores(
   const storytellerSub = submissions.find((s) => s.playerId === storytellerId);
   const storytellerCardId = storytellerSub ? storytellerSub.cardId : null;
 
-  const correctVoters = votes.filter((v) => v.voterId !== storytellerId && v.cardId === storytellerCardId);
+  // Only count votes from players who are actually in the round.
+  const playerIds = new Set(players.map((p) => p.id));
+  const validVotes = votes.filter((v) => v.voterId !== storytellerId && playerIds.has(v.voterId));
+  const correctCount = validVotes.filter((v) => v.cardId === storytellerCardId).length;
+  const voterCount = validVotes.length;
 
-  const nonStorytellers = players.filter((p) => p.id !== storytellerId);
-  const totalNonStorytellersCount = nonStorytellers.length;
-  const correctCount = correctVoters.length;
-
-  const everyoneGuessed = totalNonStorytellersCount > 0 && correctCount === totalNonStorytellersCount;
+  const everyoneGuessed = voterCount > 0 && correctCount === voterCount;
   const nobodyGuessed = correctCount === 0;
 
   const votesReceivedByPlayer = new Map<string, string[]>();
   players.forEach((p) => votesReceivedByPlayer.set(p.id, []));
 
-  votes.forEach((v) => {
+  validVotes.forEach((v) => {
     const cardOwnerId = cardOwnerMap.get(v.cardId);
     if (cardOwnerId && cardOwnerId !== v.voterId) {
       const voterObj = players.find((p) => p.id === v.voterId);
@@ -50,18 +55,15 @@ export function calculateRoundScores(
   return players.map((player) => {
     const isStoryteller = player.id === storytellerId;
     const mySub = submissions.find((s) => s.playerId === player.id);
-    const myVote = votes.find((v) => v.voterId === player.id);
+    const myVote = validVotes.find((v) => v.voterId === player.id);
 
     let storytellerPoints = 0;
     let correctGuessPoints = 0;
     let bonusVotePoints = 0;
 
     if (isStoryteller) {
-      // Penalty rules: if EVERYONE guessed the storyteller's card, the clue was
-      // too obvious → -3; if NOBODY guessed, it was too obscure → -2; otherwise
-      // the normal +3.
-      if (everyoneGuessed) storytellerPoints = -3;
-      else if (nobodyGuessed) storytellerPoints = -2;
+      if (everyoneGuessed) storytellerPoints = -PENALTY_EVERYONE_GUESSED;
+      else if (nobodyGuessed) storytellerPoints = -PENALTY_NOBODY_GUESSED;
       else storytellerPoints = 3;
     } else {
       if (everyoneGuessed || nobodyGuessed) {
@@ -74,8 +76,11 @@ export function calculateRoundScores(
       bonusVotePoints = votersForMe.length;
     }
 
-    const totalRoundPoints = storytellerPoints + correctGuessPoints + bonusVotePoints;
-    const newTotalScore = player.score + totalRoundPoints;
+    // A score never drops below zero; the round delta reflects what was
+    // actually applied.
+    const rawTotal = player.score + storytellerPoints + correctGuessPoints + bonusVotePoints;
+    const newTotalScore = Math.max(0, rawTotal);
+    const totalRoundPoints = newTotalScore - player.score;
 
     return {
       playerId: player.id,

@@ -3,7 +3,8 @@
  * No Firestore — plays full games in-process.
  * Run: tsx server/tests/engine.test.ts
  */
-import { DixitRoom } from '../../src/game/room';
+import { DixitRoom, TOTAL_CARDS } from '../../src/game/room';
+import { calculateRoundScores } from '../../src/game/scoring';
 
 let pass = 0, fail = 0;
 const assert = (c: boolean, m: string) => { c ? (pass++, console.log('[PASS] ' + m)) : (fail++, console.log('[FAIL] ' + m)); };
@@ -16,7 +17,7 @@ function setup(n: number, settings?: any) {
 }
 
 function playFull(n: number) {
-  const { room, uids } = setup(n, { winningScore: 6, maxRounds: 30 });
+  const { room, uids } = setup(n, { winningScore: 6 });
   assert(room.data.players.length === n, `${n}p: ${n} მოთამაშე`);
 
   // Min 3 players enforced.
@@ -34,9 +35,21 @@ function playFull(n: number) {
   const nonSt = () => room.data.players.filter((p) => p.id !== room.data.storytellerPlayerId);
   let guard = 0;
   let sawVotingPrivacy = false;
+  const seenCards = new Set<string>();
+  const seenUrls = new Set<string>();
+  let repeat = false, dupInHand = false;
+  const recordHands = () => Object.values(room.data.playerHands).forEach((h) => {
+    const ids = h.map((c) => c.id);
+    if (new Set(ids).size !== ids.length || new Set(h.map((c) => c.url)).size !== h.length) dupInHand = true;
+    h.forEach((c) => {
+      if (!seenCards.has(c.id) && seenUrls.has(c.url)) repeat = true;
+      seenCards.add(c.id); seenUrls.add(c.url);
+    });
+  });
   while (room.data.phase !== 'GAME_OVER' && guard < 400) {
     guard++;
     const d = room.data;
+    recordHands();
     switch (d.phase) {
       case 'STORYTELLER_SELECTING': {
         const st = d.storytellerPlayerId!;
@@ -75,6 +88,8 @@ function playFull(n: number) {
   }
 
   assert(room.data.phase === 'GAME_OVER', `${n}p: თამაში დასრულდა (guard=${guard})`);
+  assert(!dupInHand, `${n}p: ხელში ორი ერთნაირი ბარათი არასდროს ყოფილა`);
+  assert(!repeat, `${n}p: არცერთი სურათი არ განმეორდა თამაშში (${seenCards.size} უნიკალური)`);
   assert(!!room.data.winnerPlayerId, `${n}p: გამარჯვებული განისაზღვრა`);
   assert(sawVotingPrivacy, `${n}p: ხმის მიცემისას ბარათების მფლობელი დამალულია`);
   const maxScore = Math.max(...room.data.players.map((p) => p.score));
@@ -97,6 +112,52 @@ for (const n of [3, 4, 6]) playFull(n);
   });
   room.onTimerExpired(); // ROUND_RESULTS -> next round
   assert(room.data.storytellerPlayerId !== st1, 'მთხრობელი შეიცვალა შემდეგ რაუნდში');
+}
+
+// Scoring rules.
+{
+  const players = ['s', 'a', 'b', 'c'].map((id) => ({ id, displayName: id, avatarUrl: '', score: 10 }));
+  const subs = players.map((p) => ({ playerId: p.id, cardId: 'c_' + p.id, isStorytellerCard: p.id === 's', revealPosition: 0, submittedAt: 0, autoSubmitted: false }));
+  const vote = (voterId: string, cardId: string) => ({ voterId, cardId, submittedAt: 0, autoSubmitted: false });
+  const all = calculateRoundScores('s', subs, [vote('a', 'c_s'), vote('b', 'c_s'), vote('c', 'c_s')], players);
+  assert(all.find((r) => r.playerId === 's')!.newTotalScore === 7, 'ყველამ გამოიცნო → მთხრობელს -3');
+  assert(all.find((r) => r.playerId === 'a')!.totalRoundPoints === 2, 'ყველამ გამოიცნო → სხვებს +2');
+  const none = calculateRoundScores('s', subs, [vote('a', 'c_b'), vote('b', 'c_a'), vote('c', 'c_a')], players);
+  assert(none.find((r) => r.playerId === 's')!.newTotalScore === 8, 'ვერავინ გამოიცნო → მთხრობელს -2');
+  assert(none.find((r) => r.playerId === 'a')!.totalRoundPoints === 4, 'ვერავინ გამოიცნო → სხვებს +2 + ბლეფი');
+  const some = calculateRoundScores('s', subs, [vote('a', 'c_s'), vote('b', 'c_a'), vote('c', 'c_s')], players);
+  assert(some.find((r) => r.playerId === 's')!.totalRoundPoints === 3, 'ზოგმა გამოიცნო → მთხრობელს +3');
+  const low = calculateRoundScores('s', subs, [vote('a', 'c_s'), vote('b', 'c_s'), vote('c', 'c_s')], players.map((p) => ({ ...p, score: 1 })));
+  assert(low.find((r) => r.playerId === 's')!.newTotalScore === 0, 'ქულა 0-ზე ქვემოთ არ ჩადის');
+}
+
+// No round limit: a game with an unreachable target runs until the deck is exhausted.
+{
+  const { room, uids } = setup(5, { winningScore: 10000 });
+  room.startGame(uids[0]);
+  let rounds = 0, guard = 0;
+  while (room.data.phase !== 'GAME_OVER' && guard++ < 5000) {
+    const d = room.data;
+    const others = d.players.filter((p) => p.id !== d.storytellerPlayerId);
+    if (d.phase === 'STORYTELLER_SELECTING') room.submitClueAndCard(d.storytellerPlayerId!, 'x', d.playerHands[d.storytellerPlayerId!][0].id);
+    else if (d.phase === 'PLAYERS_SELECTING') others.forEach((p) => room.submitPlayerCard(p.id, d.playerHands[p.id][0].id));
+    else if (d.phase === 'VOTING') others.forEach((p) => room.submitVote(p.id, d.shuffledRevealedCards.find((rc) => rc.ownerPlayerId !== p.id)!.cardId));
+    else { rounds++; room.onTimerExpired(); }
+  }
+  assert(rounds >= Math.floor((TOTAL_CARDS - 30) / 5), `რაუნდების ლიმიტი არ არის (${rounds} რაუნდი, ${TOTAL_CARDS} ბარათი)`);
+  assert(room.data.phase === 'GAME_OVER', 'დასტა რომ ამოიწურა, თამაში დასრულდა');
+}
+
+// Host can kick a stuck player and the round continues.
+{
+  const { room, uids } = setup(4);
+  room.startGame(uids[0]);
+  const st = room.data.storytellerPlayerId!;
+  room.submitClueAndCard(st, 'x', room.data.playerHands[st][0].id);
+  const others = room.data.players.filter((p) => p.id !== st);
+  others.slice(0, 2).forEach((p) => room.submitPlayerCard(p.id, room.data.playerHands[p.id][0].id));
+  room.kick(uids[0], others[2].id === uids[0] ? others[1].id : others[2].id);
+  assert(room.data.phase === 'VOTING', 'გაჭედილი მოთამაშის გაგდების შემდეგ თამაში გაგრძელდა');
 }
 
 console.log(`\n=== SUMMARY: ${pass} Passed, ${fail} Failed ===`);

@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { Sparkles, Clock, CheckCircle2, Award, Maximize2, X, Settings } from 'lucide-react';
+import { Sparkles, Clock, CheckCircle2, Award, Maximize2, X, Settings, SkipForward, UserX } from 'lucide-react';
 import { Card, Language, PrivatePlayerState, PublicGameState, RoomSettings } from '../types';
 import { t } from '../i18n';
 import { soundEffects } from '../utils/soundEffects';
@@ -19,6 +19,8 @@ interface GameTableProps {
   onSubmitVote: (cardId: string) => void;
   onUpdateSettings: (settings: Partial<RoomSettings>) => void;
   onSendReaction: (emoji: string) => void;
+  onNextRound: () => void;
+  onKickPlayer: (playerId: string) => void;
 }
 
 export const GameTable: React.FC<GameTableProps> = ({
@@ -29,7 +31,9 @@ export const GameTable: React.FC<GameTableProps> = ({
   onSubmitPlayerCard,
   onSubmitVote,
   onUpdateSettings,
-  onSendReaction
+  onSendReaction,
+  onNextRound,
+  onKickPlayer
 }) => {
   const [clueInput, setClueInput] = useState('');
   const [selectedHandCardId, setSelectedHandCardId] = useState<string | null>(null);
@@ -51,23 +55,30 @@ export const GameTable: React.FC<GameTableProps> = ({
 
   // Timer Countdown Logic
   useEffect(() => {
-    if (!roomState.phaseEndsAt) return;
-
-    const interval = setInterval(() => {
-      const remaining = Math.max(0, Math.ceil((roomState.phaseEndsAt! - Date.now()) / 1000));
+    if (!roomState.phaseEndsAt) { setTimeLeft(0); return; }
+    // Correct for clock skew between this device and the host.
+    const skew = roomState.serverTime ? Date.now() - roomState.serverTime : 0;
+    const endsAt = roomState.phaseEndsAt + (Math.abs(skew) > 2000 ? skew : 0);
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
       setTimeLeft(remaining);
-
-      if (remaining <= 5 && remaining > 0) {
-        soundEffects.playTimerTick();
-      }
+      return remaining;
+    };
+    tick();
+    const interval = setInterval(() => {
+      const remaining = tick();
+      if (remaining <= 5 && remaining > 0) soundEffects.playTimerTick();
     }, 1000);
 
     return () => clearInterval(interval);
   }, [roomState.phaseEndsAt]);
 
+  // Only resync while the modal is closed — otherwise every room update would
+  // wipe the host's in-progress edits.
+  const settingsKey = JSON.stringify(roomState.settings);
   useEffect(() => {
-    setLocalSettings(roomState.settings);
-  }, [roomState.settings]);
+    if (!showSettingsModal) setLocalSettings(roomState.settings);
+  }, [settingsKey, showSettingsModal]);
 
   // Reset any stale local selection whenever the round or phase changes.
   // Without this, a card id selected in a previous round (already removed from
@@ -81,16 +92,16 @@ export const GameTable: React.FC<GameTableProps> = ({
     setLocallySubmitted(false);
   }, [roomState.roundNumber, roomState.phase]);
 
-  // Guaranteed-visible fallback so a card never renders as a broken icon. Uses a
-  // distinct picsum id derived from the card id (range 300+) so a rare failed
-  // image can't collide with another card's picture.
-  const handleImgError = (e: React.SyntheticEvent<HTMLImageElement>, cardId: string) => {
+  // Guaranteed-visible fallback so a card never renders as a broken icon.
+  // Retry once (Wikimedia occasionally rate-limits a request); never swap in a
+  // random stock photo, which could duplicate another card.
+  const handleImgError = (e: React.SyntheticEvent<HTMLImageElement>, _cardId: string) => {
     const img = e.currentTarget;
-    if (img.dataset.fallback === '1') return;
-    img.dataset.fallback = '1';
-    let h = 7;
-    for (let i = 0; i < cardId.length; i++) h = (h * 31 + cardId.charCodeAt(i)) >>> 0;
-    img.src = `https://picsum.photos/id/${300 + (h % 600)}/400/600`;
+    const tries = Number(img.dataset.tries || '0');
+    if (tries >= 2) return;
+    img.dataset.tries = String(tries + 1);
+    const src = img.src;
+    setTimeout(() => { img.src = `${src.split("?")[0]}?retry=${tries + 1}`; }, 800 * (tries + 1));
   };
 
   const selectedHandInHand = !!selectedHandCardId && myState.hand.some((c) => c.id === selectedHandCardId);
@@ -193,10 +204,21 @@ export const GameTable: React.FC<GameTableProps> = ({
                 className="flex items-center gap-2 p-2 rounded-xl bg-slate-950/60 border border-slate-800"
               >
                 <span className="text-xl">{p.avatarUrl}</span>
-                <div className="truncate">
+                <div className="truncate flex-1">
                   <span className="block text-xs font-bold text-white truncate">{p.displayName}</span>
                   <span className="text-[11px] font-mono text-pink-300">{p.score} ქულა</span>
                 </div>
+                {isHost && p.id !== myState.playerId && (
+                  <button
+                    onClick={() => {
+                      if (window.confirm(`${p.displayName} — გავაგდოთ ოთახიდან?`)) onKickPlayer(p.id);
+                    }}
+                    title="ოთახიდან გაგდება"
+                    className="p-1.5 rounded-lg bg-rose-950/70 hover:bg-rose-900 text-rose-300 border border-rose-500/30"
+                  >
+                    <UserX className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -307,6 +329,7 @@ export const GameTable: React.FC<GameTableProps> = ({
                     არჩეულია: {roomState.submissionsCount - 1} / {roomState.targetSubmissionsCount - 1}
                   </span>
                 </div>
+                <WaitingFor roomState={roomState} doneIds={roomState.submittedPlayerIds} />
               </div>
             )}
           </div>
@@ -351,7 +374,7 @@ export const GameTable: React.FC<GameTableProps> = ({
                       src={revCard.thumbnailUrl || revCard.url}
                       alt="Revealed card"
                       referrerPolicy="no-referrer"
-                      loading="lazy"
+                      decoding="async"
                       onError={(e) => handleImgError(e, revCard.cardId)}
                       className="w-full h-full object-cover bg-slate-800"
                     />
@@ -405,6 +428,7 @@ export const GameTable: React.FC<GameTableProps> = ({
               ) : (
                 <p className="text-xs text-purple-300 italic">{t(language, 'storytellerCantVote')}</p>
               )}
+              <WaitingFor roomState={roomState} doneIds={roomState.votedPlayerIds} />
             </div>
           </div>
         )}
@@ -480,17 +504,29 @@ export const GameTable: React.FC<GameTableProps> = ({
                       <span className="text-xs text-slate-400">
                         {sc.correctGuessPoints > 0 && `+${sc.correctGuessPoints} გამოცნობა `}
                         {sc.storytellerPoints > 0 && `+${sc.storytellerPoints} მთხრობელი `}
-                        {sc.storytellerPoints < 0 && `${sc.storytellerPoints} მთხრობელი `}
+                        {sc.storytellerPoints < 0 && (sc.storytellerPoints === -3 ? `${sc.storytellerPoints} ყველამ გამოიცნო ` : `${sc.storytellerPoints} ვერავინ გამოიცნო `)}
                         {sc.bonusVotePoints > 0 && `+${sc.bonusVotePoints} ბლეფი `}
                       </span>
                     </div>
                   </div>
                   <span className={`text-lg font-mono font-black ${sc.totalRoundPoints < 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
-                    {sc.totalRoundPoints >= 0 ? `+${sc.totalRoundPoints}` : sc.totalRoundPoints}
+                    {sc.totalRoundPoints < 0 ? sc.totalRoundPoints : `+${sc.totalRoundPoints}`}
                   </span>
                 </div>
               ))}
             </div>
+
+            {roomState.phase === 'ROUND_RESULTS' && (isHost || timeLeft === 0) && (
+              <div className="text-center">
+                <button
+                  onClick={onNextRound}
+                  className="px-8 py-3 bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-500 hover:to-pink-500 text-white font-bold text-xs rounded-2xl shadow-xl inline-flex items-center gap-2"
+                >
+                  <SkipForward className="w-4 h-4" />
+                  {roomState.winnerPlayerId ? 'შედეგების ნახვა' : 'შემდეგი რაუნდი'}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -527,7 +563,7 @@ export const GameTable: React.FC<GameTableProps> = ({
                   src={card.thumbnailUrl || card.url}
                   alt="Hand card"
                   referrerPolicy="no-referrer"
-                  loading="lazy"
+                  decoding="async"
                   onError={(e) => handleImgError(e, card.id)}
                   className="w-full h-full object-cover bg-slate-800"
                 />
@@ -551,8 +587,8 @@ export const GameTable: React.FC<GameTableProps> = ({
 
       {/* Card Zoom Preview Modal */}
       {previewCard && (
-        <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="relative max-w-lg w-full bg-slate-900 border border-purple-500/30 rounded-3xl p-4 shadow-2xl flex flex-col items-center">
+        <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4" onClick={() => setPreviewCard(null)}>
+          <div onClick={(e) => e.stopPropagation()} className="relative max-w-lg w-full bg-slate-900 border border-purple-500/30 rounded-3xl p-4 shadow-2xl flex flex-col items-center">
             <button
               onClick={() => setPreviewCard(null)}
               className="absolute top-4 right-4 p-2 bg-slate-800 hover:bg-slate-700 rounded-full text-slate-300 transition-colors"
@@ -582,5 +618,18 @@ export const GameTable: React.FC<GameTableProps> = ({
         />
       )}
     </div>
+  );
+};
+
+/** Names of the active players the table is still waiting on. */
+const WaitingFor: React.FC<{ roomState: PublicGameState; doneIds: string[] }> = ({ roomState, doneIds }) => {
+  const waiting = roomState.players.filter(
+    (p) => !p.isSpectator && p.id !== roomState.storytellerPlayerId && !doneIds.includes(p.id)
+  );
+  if (waiting.length === 0) return null;
+  return (
+    <p className="mt-2 text-[11px] text-slate-400">
+      ველოდებით: {waiting.map((p) => `${p.avatarUrl} ${p.displayName}`).join(', ')}
+    </p>
   );
 };

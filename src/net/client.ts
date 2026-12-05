@@ -15,7 +15,7 @@
  */
 import {
   addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, orderBy, query,
-  setDoc, Firestore, Unsubscribe,
+  setDoc, writeBatch, Firestore, Unsubscribe,
 } from 'firebase/firestore';
 import { Auth, onAuthStateChanged, signInAnonymously } from 'firebase/auth';
 import { db as defaultDb, auth as defaultAuth } from '../firebase';
@@ -57,7 +57,10 @@ export class DixitClient {
   private actionUnsub: Unsubscribe | null = null;
   private roomUnsubs: Unsubscribe[] = [];
   private timer: any = null;
+  private watchdog: any = null;
   private joinTimeout: any = null;
+  private processedActionIds = new Set<string>();
+  private onVisible = () => { if (typeof document !== 'undefined' && document.visibilityState === 'visible') this.checkTimer(); };
   private subscribedAt = 0;
 
   private lastPublic: PublicGameState | null = null;
@@ -106,7 +109,8 @@ export class DixitClient {
         this.optimisticProfile(action.displayName, action.avatarUrl);
         void this.sendAction('UPDATE_PROFILE', { displayName: action.displayName, avatarUrl: action.avatarUrl });
         break;
-      case 'LIST_PUBLIC_ROOMS': case 'KICK_PLAYER': case 'TRANSFER_HOST': break;
+      case 'KICK_PLAYER': void this.sendAction('KICK_PLAYER', { targetPlayerId: action.targetPlayerId }); break;
+      case 'LIST_PUBLIC_ROOMS': case 'TRANSFER_HOST': break;
       default: { const { type, ...payload } = action as any; void this.sendAction(type, payload); break; }
     }
   }
@@ -118,6 +122,10 @@ export class DixitClient {
     this.teardown();
     this.engine = DixitRoom.create(this.uid, displayName, avatarUrl, roomName, settings);
     this.code = this.engine.data.code;
+    // The security rules check host ownership against the room doc as it was
+    // before a batch, so the room doc must exist before the first batch.
+    const d = this.engine.data;
+    await setDoc(this.roomRef(), clean({ ...this.engine.getPublicState(), memberUids: d.players.map((p) => p.id), updatedAt: Date.now() }));
     await this.persist();
     this.startHost();
     this.subscribe(this.code);
@@ -175,7 +183,26 @@ export class DixitClient {
   }
 
   private async leave() {
-    if (this.code) await this.sendAction('LEAVE_ROOM', {}).catch(() => {});
+    // Stop listening first so a late snapshot can't pull the UI back into the
+    // room the player just left.
+    this.roomUnsubs.forEach((u) => u());
+    this.roomUnsubs = [];
+    this.lastPublic = null;
+    this.lastPrivate = null;
+    if (this.actionUnsub) { this.actionUnsub(); this.actionUnsub = null; }
+    if (this.code && this.hostRunning && this.engine) {
+      // The host's browser is the one that processes actions, so a queued
+      // LEAVE would never be handled once we tear down. Apply it directly and
+      // persist, which hands the host role (and the full state) to the next
+      // player in one atomic write.
+      const eng = this.engine;
+      await (this.actionChain = this.actionChain.then(async () => {
+        eng.leave(this.uid);
+        await this.persist();
+      }).catch((e) => console.error('leave', e)));
+    } else if (this.code) {
+      await this.sendAction('LEAVE_ROOM', {}).catch(() => {});
+    }
     ls.removeItem('dreamclue_room');
     this.teardown();
   }
@@ -324,10 +351,31 @@ export class DixitClient {
       snap.docChanges().forEach((ch) => {
         if (ch.type !== 'added') return;
         const id = ch.doc.id; const data = ch.doc.data() as any;
+        if (this.processedActionIds.has(id)) return;
+        this.processedActionIds.add(id);
         this.actionChain = this.actionChain.then(() => this.processAction(id, data)).catch((e) => console.error('action', e));
       });
     });
     this.scheduleTimer();
+    // Browsers throttle/pause timers in background tabs (phone screen locked,
+    // tab switched). A watchdog plus a visibility hook make sure the results
+    // screen still advances instead of the whole table freezing.
+    if (this.watchdog) clearInterval(this.watchdog);
+    this.watchdog = setInterval(() => this.checkTimer(), 2000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisible);
+  }
+
+  private checkTimer() {
+    const eng = this.engine;
+    if (!eng || !this.hostRunning) return;
+    const { phase, phaseEndsAt } = eng.data;
+    if (phase === 'ROUND_RESULTS' && phaseEndsAt && Date.now() >= phaseEndsAt) {
+      this.actionChain = this.actionChain.then(async () => {
+        if (eng.data.phase !== 'ROUND_RESULTS' || !eng.data.phaseEndsAt || Date.now() < eng.data.phaseEndsAt) return;
+        eng.onTimerExpired();
+        await this.persist();
+      }).catch((e) => console.error('timer', e));
+    }
   }
 
   private async processAction(id: string, action: { uid: string; type: string; payload?: any }) {
@@ -347,10 +395,15 @@ export class DixitClient {
       case 'SUBMIT_CLUE_AND_CARD': res = eng.submitClueAndCard(uid, p.clue, p.cardId); break;
       case 'SUBMIT_PLAYER_CARD': res = eng.submitPlayerCard(uid, p.cardId); break;
       case 'SUBMIT_VOTE': res = eng.submitVote(uid, p.cardId); break;
+      case 'NEXT_ROUND': res = eng.nextRound(uid); break;
+      case 'KICK_PLAYER': res = eng.kick(uid, p.targetPlayerId); break;
     }
     if (res?.error && uid === this.uid) this.cb.onError(res.error);
-    await this.persist();
-    await deleteDoc(doc(this.db, 'rooms', this.code!, 'actions', id)).catch(() => {});
+    try {
+      await this.persist();
+    } finally {
+      if (this.code) await deleteDoc(doc(this.db, 'rooms', this.code, 'actions', id)).catch(() => {});
+    }
   }
 
   private scheduleTimer() {
@@ -361,38 +414,59 @@ export class DixitClient {
     const timed = ['STORYTELLER_SELECTING', 'PLAYERS_SELECTING', 'VOTING', 'ROUND_RESULTS'];
     if (!phaseEndsAt || !timed.includes(phase)) return;
     const delay = Math.max(0, phaseEndsAt - Date.now());
-    this.timer = setTimeout(() => {
-      this.actionChain = this.actionChain.then(async () => {
-        eng.onTimerExpired();
-        await this.persist();
-      }).catch((e) => console.error('timer', e));
-    }, delay);
+    this.timer = setTimeout(() => this.checkTimer(), delay + 50);
   }
 
   private async persist() {
     const eng = this.engine;
     if (!eng || !this.code) return;
     const d = eng.data;
-    if (d._deleted) { this.teardown(); return; }
-    const pub = eng.getPublicState();
-    await setDoc(this.roomRef(), clean({ ...pub, memberUids: d.players.map((p) => p.id), updatedAt: Date.now() }));
-    await setDoc(this.fullRef(), clean({ data: d }));
-    for (const player of d.players) {
-      await setDoc(this.viewRef(player.id), clean(eng.getPrivateState(player.id)));
+    if (d._deleted) {
+      // Last player left: mark the room closed so nobody can join a dead room.
+      const b = writeBatch(this.db);
+      b.set(this.roomRef(), { _deleted: true, updatedAt: Date.now() }, { merge: true });
+      await b.commit().catch(() => {});
+      this.teardown();
+      return;
     }
+    const pub = eng.getPublicState();
+    // One atomic batch instead of N sequential writes: far fewer round-trips
+    // (the table no longer lags behind each tap), and the room/full-state/views
+    // can never be left half-updated — which also keeps a host hand-over valid
+    // because every write is checked against the pre-batch host.
+    const batch = writeBatch(this.db);
+    batch.set(this.roomRef(), clean({ ...pub, memberUids: d.players.map((p) => p.id), updatedAt: Date.now() }));
+    batch.set(this.fullRef(), clean({ data: d }));
+    for (const player of d.players) batch.set(this.viewRef(player.id), clean(eng.getPrivateState(player.id)));
     const msgs = eng.flushChat();
-    for (const m of msgs) await addDoc(this.chatCol(), clean(m));
+    for (const m of msgs) batch.set(doc(this.chatCol()), clean(m));
+    const stillHost = d.hostPlayerId === this.uid;
+    await batch.commit();
+    if (!stillHost) {
+      // We handed the room to someone else (e.g. we left): stop acting as host.
+      this.stopHost();
+      return;
+    }
     this.scheduleTimer();
   }
 
   /** Unsubscribe everything without leaving the room (for React unmount). */
   destroy() { this.teardown(); }
 
+  private stopHost() {
+    if (this.actionUnsub) { this.actionUnsub(); this.actionUnsub = null; }
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    if (this.watchdog) { clearInterval(this.watchdog); this.watchdog = null; }
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisible);
+    this.hostRunning = false;
+    this.engine = null;
+  }
+
   private teardown() {
     this.roomUnsubs.forEach((u) => u());
     this.roomUnsubs = [];
-    if (this.actionUnsub) { this.actionUnsub(); this.actionUnsub = null; }
-    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    this.stopHost();
+    this.processedActionIds.clear();
     if (this.joinTimeout) { clearTimeout(this.joinTimeout); this.joinTimeout = null; }
     this.hostRunning = false;
     this.becomingHost = false;

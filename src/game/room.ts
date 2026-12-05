@@ -28,7 +28,9 @@ export interface DixitState {
   storytellerCardId: string | null;
   players: Player[];
   settings: RoomSettings;
-  deck: Card[];
+  /** Remaining draw pile, as card ids. Cards are never reshuffled back in, so
+   * no picture is seen twice in one game. */
+  deck: string[];
   usedCardIds: string[];
   playerHands: Record<string, Card[]>;
   submissions: CardSubmission[];
@@ -43,7 +45,22 @@ export interface DixitState {
 }
 
 export type Result = { error?: string };
-const POOL: Card[] = DEFAULT_CARDS;
+// De-duplicate the library by id and by image URL so two different ids can
+// never show the same picture.
+const POOL: Card[] = (() => {
+  const seenIds = new Set<string>();
+  const seenUrls = new Set<string>();
+  const out: Card[] = [];
+  for (const c of DEFAULT_CARDS) {
+    if (seenIds.has(c.id) || seenUrls.has(c.url)) continue;
+    seenIds.add(c.id); seenUrls.add(c.url);
+    out.push(c);
+  }
+  return out;
+})();
+const CARD_BY_ID = new Map(POOL.map((c) => [c.id, c] as const));
+export const cardById = (id: string): Card | undefined => CARD_BY_ID.get(id);
+export const TOTAL_CARDS = POOL.length;
 
 function shuffle<T>(arr: T[]): T[] {
   const a = [...arr];
@@ -52,17 +69,15 @@ function shuffle<T>(arr: T[]): T[] {
 }
 
 export const DEFAULT_SETTINGS: RoomSettings = {
-  maxPlayers: 8, winningScore: 30, maxRounds: 10, handSize: 6,
+  maxPlayers: 8, winningScore: 30, maxRounds: 0, handSize: 6,
   clueTimer: 60, cardTimer: 60, votingTimer: 45, resultsTimer: 12,
   language: 'ka', threePlayerVariant: false, publicRoom: true,
   allowSpectators: true, requireWrittenClue: false, imageProvider: 'all',
 };
 
-function selectGameDeck(): Card[] {
-  // Use the WHOLE shuffled library as the game deck. Cards are dealt without
-  // replacement and never returned, so no image repeats during a game and no
-  // player can ever hold two of the same card.
-  return shuffle(POOL);
+/** The whole library, shuffled. Every card appears at most once per game. */
+function selectGameDeck(): string[] {
+  return shuffle(POOL.map((c) => c.id));
 }
 
 export class DixitRoom {
@@ -91,7 +106,15 @@ export class DixitRoom {
     return new DixitRoom(data);
   }
 
-  static rehydrate(data: DixitState): DixitRoom { return new DixitRoom(data); }
+  static rehydrate(data: DixitState): DixitRoom {
+    // Older saves stored the deck as full Card objects; normalise to ids and
+    // drop anything no longer in the library.
+    const deck = (data.deck || []).map((c: any) => (typeof c === 'string' ? c : c?.id)).filter((id: string) => CARD_BY_ID.has(id));
+    data.deck = deck;
+    data.usedCardIds = data.usedCardIds || [];
+    data.playerHands = data.playerHands || {};
+    return new DixitRoom(data);
+  }
 
   flushChat(): ChatMessage[] { const out = this.pendingChat; this.pendingChat = []; return out; }
   private getPlayer(id: string | null) { return id ? this.data.players.find(p => p.id === id) : undefined; }
@@ -202,6 +225,23 @@ export class DixitRoom {
     this.say(`ახალი მთხრობელია: ${this.getPlayer(d.storytellerPlayerId)?.displayName || ''}.`);
   }
 
+  /** Host removes a player (e.g. someone whose phone died and blocks the round). */
+  kick(uid: string, targetId: string): Result {
+    const d = this.data;
+    if (d.hostPlayerId !== uid || targetId === uid) return {};
+    if (!this.getPlayer(targetId)) return {};
+    return this.leave(targetId);
+  }
+
+  /** Skip the results screen. Host may do it anytime; others once the timer ran out. */
+  nextRound(uid: string): Result {
+    const d = this.data;
+    if (d.phase !== 'ROUND_RESULTS') return {};
+    const timerDone = !d.phaseEndsAt || Date.now() >= d.phaseEndsAt - 1000;
+    if (d.hostPlayerId !== uid && !timerDone) return {};
+    return this.onTimerExpired();
+  }
+
   toggleReady(uid: string): Result {
     const p = this.getPlayer(uid);
     if (p && this.data.phase === 'LOBBY') p.isReady = !p.isReady;
@@ -234,9 +274,10 @@ export class DixitRoom {
   startGame(uid: string): Result {
     const d = this.data;
     if (d.hostPlayerId !== uid || (d.phase !== 'LOBBY' && d.phase !== 'GAME_OVER')) return {};
-    const active = this.activePlayers();
-    if (active.length < 3) return { error: 'თამაშის დასაწყებად საჭიროა მინიმუმ 3 მოთამაშე!' };
-    d.players.forEach(p => { p.score = 0; p.isReady = true; });
+    if (d.players.length < 3) return { error: 'თამაშის დასაწყებად საჭიროა მინიმუმ 3 მოთამაშე!' };
+    // Everyone in the room (including people who joined mid-game as
+    // spectators) takes part in a fresh game, up to the seat limit.
+    d.players.forEach((p, i) => { p.score = 0; p.isReady = true; p.isSpectator = i >= d.settings.maxPlayers; });
     d.roundNumber = 1;
     d.deck = selectGameDeck();
     d.usedCardIds = [];
@@ -244,7 +285,7 @@ export class DixitRoom {
     d.winnerPlayerId = null;
     d.lastRoundScores = null;
     d.submissions = []; d.votes = []; d.clue = null; d.storytellerCardId = null; d.shuffledRevealedCards = [];
-    d.storytellerPlayerId = active[0].id;
+    d.storytellerPlayerId = this.activePlayers()[0].id;
     this.dealCards(d.settings.handSize);
     // No auto-advance timer on input phases: the game waits for the players
     // themselves and never plays a move on anyone's behalf.
@@ -277,11 +318,12 @@ export class DixitRoom {
     const hand = d.playerHands[uid] || [];
     const existingSubIndex = d.submissions.findIndex(s => s.playerId === uid);
     const cardIndex = hand.findIndex(c => c.id === cardId);
-    if (cardIndex === -1 && existingSubIndex === -1) return { error: 'ეს ბარათი არ გაქვთ ხელში!' };
+    if (cardIndex === -1 && (existingSubIndex === -1 || d.submissions[existingSubIndex].cardId !== cardId)) return { error: 'ეს ბარათი არ გაქვთ ხელში!' };
     if (existingSubIndex !== -1) {
       const oldSub = d.submissions[existingSubIndex];
-      const oldCard = this.activeCardPool().find(c => c.id === oldSub.cardId);
-      if (oldCard) hand.push(oldCard);
+      if (oldSub.cardId === cardId) return {}; // same card re-sent — nothing to do
+      const oldCard = cardById(oldSub.cardId);
+      if (oldCard && !hand.some(c => c.id === oldCard.id)) hand.push(oldCard);
       d.submissions.splice(existingSubIndex, 1);
     }
     const cIdx = hand.findIndex(c => c.id === cardId);
@@ -297,11 +339,11 @@ export class DixitRoom {
     const shuffledSubs = shuffle([...d.submissions]);
     d.shuffledRevealedCards = shuffledSubs.map((sub, index) => {
       sub.revealPosition = index;
-      const cardObj = this.activeCardPool().find(c => c.id === sub.cardId);
+      const cardObj = cardById(sub.cardId);
       return {
         cardId: sub.cardId,
-        url: cardObj ? cardObj.url : 'https://picsum.photos/800/1000',
-        thumbnailUrl: cardObj ? cardObj.thumbnailUrl : 'https://picsum.photos/300/400',
+        url: cardObj ? cardObj.url : '',
+        thumbnailUrl: cardObj ? cardObj.thumbnailUrl : '',
         position: index, ownerPlayerId: sub.playerId,
       };
     });
@@ -315,6 +357,8 @@ export class DixitRoom {
     if (d.phase !== 'VOTING' || uid === d.storytellerPlayerId) return {};
     const mySub = d.submissions.find(s => s.playerId === uid);
     if (mySub && mySub.cardId === cardId) return { error: 'საკუთარ ბარათზე ხმის მიცემა აკრძალულია!' };
+    if (!d.shuffledRevealedCards.some(rc => rc.cardId === cardId)) return {};
+    if (!this.getPlayer(uid) || this.getPlayer(uid)!.isSpectator) return {};
     const existing = d.votes.findIndex(v => v.voterId === uid);
     if (existing !== -1) d.votes.splice(existing, 1);
     d.votes.push({ voterId: uid, cardId, submittedAt: Date.now(), autoSubmitted: false });
@@ -329,10 +373,14 @@ export class DixitRoom {
     const roundScores = calculateRoundScores(d.storytellerPlayerId!, d.submissions, d.votes, profiles);
     roundScores.forEach(sd => { const pl = d.players.find(p => p.id === sd.playerId); if (pl) pl.score = sd.newTotalScore; });
     d.lastRoundScores = roundScores;
-    // The game is NOT limited by a round count — it runs until someone reaches
-    // the target score.
+    // The game ends only on points (no round limit) — or, as in the board
+    // game, when the draw pile can no longer refill everyone's hand, since
+    // pictures are never reused within a game.
     const winner = d.players.find(p => p.score >= d.settings.winningScore);
-    if (winner) {
+    const cardsNeeded = this.activePlayers().length; // one per player per round
+    const deckExhausted = d.deck.length < cardsNeeded;
+    if (winner || deckExhausted) {
+      if (!winner && deckExhausted) this.say('ბარათები ამოიწურა — თამაში სრულდება!');
       const sorted = [...d.players].sort((a, b) => b.score - a.score);
       d.winnerPlayerId = sorted[0].id;
     }
@@ -371,23 +419,26 @@ export class DixitRoom {
     return {};
   }
 
+  /**
+   * Top every active player's hand up to targetHandSize from the draw pile.
+   * Cards are never reshuffled back in and a card already held, on the table or
+   * used earlier this game is never dealt again, so nobody sees a repeat and no
+   * hand can hold two copies of the same picture.
+   */
   private dealCards(targetHandSize: number) {
     const d = this.data;
     const used = new Set(d.usedCardIds);
-    d.players.forEach(player => {
-      const hand = d.playerHands[player.id] || [];
-      const needed = targetHandSize - hand.length;
-      for (let i = 0; i < needed; i++) {
-        if (d.deck.length === 0) {
-          const held = new Set<string>();
-          Object.values(d.playerHands).forEach(h => h.forEach(c => held.add(c.id)));
-          // Prefer cards never used this game (no repeats). Only if the whole
-          // library is exhausted do we fall back to recycling discarded cards.
-          let fresh = POOL.filter(c => !held.has(c.id) && !used.has(c.id));
-          if (fresh.length === 0) fresh = POOL.filter(c => !held.has(c.id));
-          d.deck = shuffle(fresh);
-        }
-        if (d.deck.length > 0) { const drawn = d.deck.pop()!; hand.push(drawn); used.add(drawn.id); }
+    const seenUrls = new Set<string>();
+    for (const id of used) { const c = cardById(id); if (c) seenUrls.add(c.url); }
+    Object.values(d.playerHands).forEach(h => h.forEach(c => { used.add(c.id); seenUrls.add(c.url); }));
+    this.activePlayers().forEach(player => {
+      const hand = (d.playerHands[player.id] || []).filter((c, i, arr) => arr.findIndex(x => x.id === c.id) === i);
+      while (hand.length < targetHandSize && d.deck.length > 0) {
+        const id = d.deck.pop()!;
+        const card = cardById(id);
+        if (!card || used.has(id) || seenUrls.has(card.url)) continue;
+        used.add(id); seenUrls.add(card.url);
+        hand.push(card);
       }
       d.playerHands[player.id] = hand;
     });
@@ -415,6 +466,7 @@ export class DixitRoom {
       phaseEndsAt: d.phaseEndsAt, serverTime: Date.now(),
       lastRoundScores: d.lastRoundScores, winnerPlayerId: d.winnerPlayerId,
       usedCardCount: d.usedCardIds.length, totalCardCount: POOL.length,
+      deckRemaining: d.deck.length,
       gameHistoryCount: d.gameHistoryCount,
     };
   }
@@ -432,16 +484,6 @@ export class DixitRoom {
       confirmedVote: !!myVote,
       reconnectToken: uid,
     };
-  }
-
-  private activeCardPool(): Card[] {
-    const ids = new Set([
-      ...this.data.deck.map((c) => c.id),
-      ...this.data.usedCardIds,
-      ...Object.values(this.data.playerHands).flat().map((c) => c.id),
-    ]);
-    const pool = POOL.filter((c) => ids.has(c.id));
-    return pool.length ? pool : POOL;
   }
 }
 

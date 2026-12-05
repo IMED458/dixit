@@ -44,7 +44,7 @@ export interface Card {
 export interface RoomSettings {
   maxPlayers: number; // 3 - 8
   winningScore: number; // 10 - 50
-  maxRounds: number; // 3 - 20
+  maxRounds: number; // unused: the game is not limited by rounds
   handSize: number; // 5 - 8
   clueTimer: number; // seconds
   cardTimer: number; // seconds
@@ -150,6 +150,7 @@ export interface PublicGameState {
   winnerPlayerId: string | null;
   usedCardCount: number;
   totalCardCount: number;
+  deckRemaining?: number;
   gameHistoryCount: number;
 }
 
@@ -191,6 +192,7 @@ export type ClientToServerAction =
   | { type: 'KICK_PLAYER'; targetPlayerId: string }
   | { type: 'TRANSFER_HOST'; targetPlayerId: string }
   | { type: 'RESTART_GAME' }
+  | { type: 'NEXT_ROUND' }
   | { type: 'LIST_PUBLIC_ROOMS' };
 
 export type ServerToClientMessage =
